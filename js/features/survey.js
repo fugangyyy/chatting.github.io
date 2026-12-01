@@ -15,6 +15,9 @@
     let fillSurveyId = '';
     let resultSurveyId = '';
 
+    // 每份问卷最多被系统自动回复的次数（累计，持久化在问卷数据里）
+    const AUTO_REPLY_LIMIT = 3;
+
     const $ = (id) => document.getElementById(id);
 
     function escapeHtml(value) {
@@ -95,6 +98,7 @@
                         options: opts
                     };
                 }) : [],
+                autoReplyCount: Number(s.autoReplyCount) || 0,
                 createdAt: s.createdAt || Date.now(),
                 updatedAt: s.updatedAt || s.createdAt || Date.now()
             };
@@ -105,50 +109,51 @@
 
     /* ---------------- 供 core.js 调用：系统随机作答 ---------------- */
 
-    // 同一份问卷的「系统作答」上限：满 3 次后不再随机出题
-    // （「结果」页清空该问卷的回答后，计数会归零，可重新启用）
-    const SYSTEM_ANSWER_LIMIT = 3;
-
-    function systemAnswerCount(surveyId) {
-        return answers.filter(function (a) {
-            return a.surveyId === surveyId && (a.source === 'system' || a.respondent === '系统作答');
-        }).length;
+    // 是否已达到系统自动回复上限
+    function reachedLimit(s) {
+        return (Number(s && s.autoReplyCount) || 0) >= AUTO_REPLY_LIMIT;
     }
 
-    window.getSurveySystemCount = function (surveyId) {
-        return systemAnswerCount(surveyId);
-    };
-    window.SYSTEM_ANSWER_LIMIT = SYSTEM_ANSWER_LIMIT;
-
-    // 纯查询：是否存在可作答的问卷（不抽题、不写结果统计），
-    // 供 core.js 决定本轮要不要发问卷卡片，避免抢掉普通自定义回复。
+    // 纯查询：是否还有「能自动回复」的问卷（不抽题、不写结果统计）。
+    // 每份问卷累计最多 3 次，达到上限后不再参与系统自动回复，避免问卷刷屏。
     window.hasAvailableSurvey = function () {
         return surveys.some(function (s) {
-            if (!s || systemAnswerCount(s.id) >= SYSTEM_ANSWER_LIMIT) return false;
-            return Array.isArray(s.questions) && s.questions.some(function (q) {
+            if (!s || reachedLimit(s) || !Array.isArray(s.questions)) return false;
+            return s.questions.some(function (q) {
                 return q && Array.isArray(q.options) && q.options.length >= 2;
             });
         });
     };
 
+    // 系统成功发出一张问卷卡片后调用：累计次数 +1 并持久化（先记后发，避免并发超发）
+    window.markSurveyAutoReplied = function (surveyId) {
+        const s = surveys.find(function (x) { return x.id === surveyId; });
+        if (!s) return;
+        s.autoReplyCount = (Number(s.autoReplyCount) || 0) + 1;
+        try {
+            renderManageList();
+            renderPublishPreview();
+        } catch (e) {}
+        return saveSurveys();
+    };
+
     window.getRandomSurveyCard = function (surveyId) {
         if (!surveys.length) return null;
-        // 指定问卷时只从该问卷抽题；否则随机选一份（自动回复场景）
+        // 指定问卷时只从该问卷抽题（手动发布，不受次数上限限制）；
+        // 否则只从「未达自动回复上限」的问卷里随机选一份（系统自动回复场景）
         let survey;
         if (surveyId) {
             survey = surveys.find(function (s) { return s.id === surveyId; });
             if (!survey) return null;
-            if (systemAnswerCount(survey.id) >= SYSTEM_ANSWER_LIMIT) return null;
         } else {
-            // 自动回复：只在「还没答满 3 次」的问卷里挑，答满的自动跳过
-            const available = surveys.filter(function (s) {
-                if (!s || systemAnswerCount(s.id) >= SYSTEM_ANSWER_LIMIT) return false;
-                return Array.isArray(s.questions) && s.questions.some(function (q) {
+            const pool = surveys.filter(function (s) {
+                if (!s || reachedLimit(s) || !Array.isArray(s.questions)) return false;
+                return s.questions.some(function (q) {
                     return q && Array.isArray(q.options) && q.options.length >= 2;
                 });
             });
-            if (!available.length) return null;
-            survey = available[Math.floor(Math.random() * available.length)];
+            if (!pool.length) return null;
+            survey = pool[Math.floor(Math.random() * pool.length)];
         }
         if (!survey || !survey.questions || !survey.questions.length) return null;
         const q = survey.questions[Math.floor(Math.random() * survey.questions.length)];
@@ -185,6 +190,7 @@
         saveAnswers();
 
         return {
+            surveyId: survey.id,
             surveyTitle: survey.title || '问卷',
             question: q.label || '',
             type: q.type === 'checkbox' ? 'checkbox' : 'radio',
@@ -209,12 +215,6 @@
         }
         if (!survey) {
             notify('请先创建一份问卷', 'warning');
-            return;
-        }
-        // 同一份问卷的系统作答上限 3 次；手动发布也算一次，避免绕过上限
-        const used = systemAnswerCount(survey.id);
-        if (used >= SYSTEM_ANSWER_LIMIT) {
-            notify('「' + survey.title + '」的系统作答已满 ' + SYSTEM_ANSWER_LIMIT + ' 次，可在「结果」页清空该问卷回答后重新发布', 'warning');
             return;
         }
         const card = window.getRandomSurveyCard(id);
@@ -383,6 +383,7 @@
             savedId = uid('sv');
             surveys.push({
                 id: savedId,
+                autoReplyCount: 0,
                 title: title,
                 description: description,
                 questions: questions,
@@ -450,11 +451,15 @@
         }
         listEl.innerHTML = '<div class="sv-manage-title-label">已发布的问卷</div>' + surveys.map(function (s) {
             const count = answers.filter(function (a) { return a.surveyId === s.id; }).length;
+            const autoCount = Number(s.autoReplyCount) || 0;
+            const autoLabel = autoCount >= AUTO_REPLY_LIMIT
+                ? '系统已回复 ' + autoCount + '/' + AUTO_REPLY_LIMIT + ' 次（已达上限，不再自动回复）'
+                : '系统已回复 ' + autoCount + '/' + AUTO_REPLY_LIMIT + ' 次';
             return '' +
                 '<div class="sv-manage-item" data-id="' + escapeHtml(s.id) + '">' +
                 '<div class="sv-manage-main">' +
                 '<div class="sv-manage-name">' + escapeHtml(s.title) + '</div>' +
-                '<div class="sv-manage-meta">' + s.questions.length + ' 道题 · ' + count + ' 份回答</div>' +
+                '<div class="sv-manage-meta">' + s.questions.length + ' 道题 · ' + count + ' 份回答 · ' + autoLabel + '</div>' +
                 '</div>' +
                 '<div class="fc-list-actions">' +
                 '<button type="button" class="nf-icon-btn" data-action="edit" title="编辑"><i class="fas fa-pen"></i></button>' +
@@ -504,13 +509,13 @@
             return n + (Array.isArray(q.options) ? q.options.length : 0);
         }, 0);
         const multi = survey.questions.some(function (q) { return q.type === 'checkbox'; });
-        const used = systemAnswerCount(survey.id);
-        const quotaText = used >= SYSTEM_ANSWER_LIMIT
-            ? '<span style="color:#E07000;">系统作答 ' + used + '/' + SYSTEM_ANSWER_LIMIT + '（已满，需清空结果后才能继续发布）</span>'
-            : '系统作答 ' + used + '/' + SYSTEM_ANSWER_LIMIT + ' 次';
+        const autoCount = Number(survey.autoReplyCount) || 0;
+        const autoLabel = autoCount >= AUTO_REPLY_LIMIT
+            ? ' · 系统自动回复已达 ' + AUTO_REPLY_LIMIT + ' 次上限'
+            : ' · 系统还可自动回复 ' + (AUTO_REPLY_LIMIT - autoCount) + ' 次';
         box.innerHTML = '<div class="sv-preview-title">' + escapeHtml(survey.title) + '</div>' +
             '<div class="sv-preview-meta">' + qCount + ' 道题 · 共 ' + optCount + ' 个选项 · ' +
-            (multi ? '含多选' : '全单选') + ' · ' + quotaText + '</div>' +
+            (multi ? '含多选' : '全单选') + autoLabel + '</div>' +
             '<div class="sv-preview-qs">' + survey.questions.map(function (q, i) {
                 return '<div class="sv-preview-q"><b>' + (i + 1) + '.</b> ' + escapeHtml(q.label) + '</div>';
             }).join('') + '</div>';

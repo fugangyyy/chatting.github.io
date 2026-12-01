@@ -1742,9 +1742,8 @@ if (!isBatchMode && type === 'normal') {
                 .filter(Boolean);
             const hasNormalPool = replyPoolOnce.length > 0;
 
-            // 问卷不再无条件抢占：把它当作「一条普通回复」参与随机，谁也不挤掉谁
-            //  · 问卷与自定义回复都在 → 各占一半
-            //  · 只有问卷 → 只发问卷；没有问卷 → 全部走普通文本回复
+            // 问卷与自定义回复都可用时各占一半；问卷累计回复满 3 次后不再参与
+            // （由 hasAvailableSurvey 过滤），之后全部走普通字卡回复
             const surveyAvailable = (typeof window.hasAvailableSurvey === 'function')
                 ? window.hasAvailableSurvey() : false;
             let useSurvey = false;
@@ -1755,6 +1754,10 @@ if (!isBatchMode && type === 'normal') {
             const surveyCard = useSurvey && (typeof window.getRandomSurveyCard === 'function')
                 ? window.getRandomSurveyCard() : null;
             if (surveyCard) {
+                // 决定发送就占用一次配额（思考时间较长，先记后发，避免并发超发）
+                if (surveyCard.surveyId && typeof window.markSurveyAutoReplied === 'function') {
+                    window.markSurveyAutoReplied(surveyCard.surveyId);
+                }
                 showTypingIndicator();
                 // 问卷回复独立思考时间：默认最短 30s、最长 2 分钟，与普通回复节奏分开
                 const sMin = Math.max(1000, Number(settings.surveyReplyDelayMin) || 30000);
@@ -1800,7 +1803,7 @@ if (!isBatchMode && type === 'normal') {
                 return;
             }
 
-            // ── 普通自定义回复：沿用最初的随机单条回复逻辑（原样显示，支持日语）──
+            // ── 普通字卡回复：单条 / 多条拼接各占一半，均为随机，共用同一回复节奏 ──
             if (!hasCustomReplies) {
                 showNotification('回复库为空，请先到「自定义回复」中添加内容', 'info', 3500);
                 return;
@@ -1821,31 +1824,28 @@ if (!isBatchMode && type === 'normal') {
                 delay += settings.replyDelayMin + Math.random() * delayRange;
                 setTimeout(() => {
                     try {
-                    // 拼字卡 / 单条字卡：五五开，节奏（replyDelayMin~Max）与普通单条回复完全一致
-                    const usePairCard = Math.random() < 0.5;
                     const replyPool = replyPoolOnce;
-                    // 单条原样显示；拼字卡只取「正文|注释」里的正文
-                    const cleanCard = function (raw, mainOnly) {
-                        const text = String(raw == null ? '' : raw).trim();
-                        return mainOnly ? text.split('|')[0].trim() : text;
-                    };
+                    // 拼字卡回复与普通单条字卡回复概率相同（各 50%），都是随机挑字卡，
+                    // 并共用上面同一套 delay 回复节奏，不额外等待。
+                    const useCombined = replyPool.length > 1 && Math.random() < 0.5;
                     let replyText = '';
-                    if (usePairCard && replyPool.length >= 2) {
-                        // 拼字卡：抽两张不同的字卡拼成「2选1」，由系统自己给出答案
-                        const n = replyPool.length;
-                        const i1 = Math.floor(Math.random() * n);
-                        const i2 = (i1 + 1 + Math.floor(Math.random() * (n - 1))) % n;
-                        const cardA = cleanCard(replyPool[i1], true);
-                        const cardB = cleanCard(replyPool[i2], true);
-                        if (cardA && cardB) {
-                            const answer = Math.random() < 0.5 ? 1 : 2;
-                            const chosenText = answer === 1 ? cardA : cardB;
-                            replyText = '【2选1】\n1. ' + cardA + '\n2. ' + cardB + '\n我选：' + answer + '（' + chosenText + '）';
+                    if (useCombined) {
+                        // 随机取 2~3 条不重复字卡，原样拼接显示（支持日语，不翻译、不加问卷格式）
+                        const pool = replyPool.slice();
+                        const want = Math.min(pool.length, Math.random() < 0.5 ? 2 : 3);
+                        const parts = [];
+                        for (let k = 0; k < want; k++) {
+                            parts.push(String(pool.splice(Math.floor(Math.random() * pool.length), 1)[0] || '').trim());
                         }
-                    }
-                    if (!replyText) {
-                        // 拼字卡条件不满足（字卡不足两张 / 取到空）时退化成单条，不硬拼
-                        replyText = cleanCard(replyPool[Math.floor(Math.random() * replyPool.length)], false);
+                        replyText = parts.filter(Boolean).join('\n');
+                    } else {
+                        for (let t = 0; t < 6; t++) {
+                            const picked = replyPool[Math.floor(Math.random() * replyPool.length)];
+                            if (picked && String(picked).trim()) {
+                                replyText = String(picked).trim();
+                                break;
+                            }
+                        }
                     }
                     if (!replyText && i === replyCount - 1) {
                         hideTypingIndicator();
